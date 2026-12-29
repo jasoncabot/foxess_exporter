@@ -79,7 +79,13 @@ class ModbusClient:
             raise ConnectionError(f"transaction id mismatch ({tid} != {self.tid})")
         if body[0] & 0x80:
             raise ValueError(f"modbus exception {body[1]} reading {addr}+{count}")
-        return list(struct.unpack(f">{body[1] // 2}H", body[2:2 + body[1]]))
+        # The logger occasionally answers with a short (or stale) frame. Treat anything that isn't exactly the
+        # registers asked for as a bad read, so the socket is reset and the read retried, instead of silently
+        # returning fewer registers and leaving holes in the register map.
+        if body[0] != 3 or len(body) < 2 or body[1] != 2 * count or len(body) != 2 + body[1]:
+            raise ConnectionError(f"malformed response reading {addr}+{count}: "
+                                  f"fc={body[0] if body else None} bytes={body[1] if len(body) > 1 else None}")
+        return list(struct.unpack(f">{count}H", body[2:]))
 
     def read(self, addr, count):
         with self.lock:
@@ -154,8 +160,15 @@ def read_blocks(client, blocks):
 def collect(client):
     regs = read_blocks(client, FAST_BLOCKS)
     if time.monotonic() - _slow_cache["read_at"] > SLOW_INTERVAL:
-        _slow_cache["regs"] = read_blocks(client, SLOW_BLOCKS)
-        _slow_cache["read_at"] = time.monotonic()
+        try:
+            _slow_cache["regs"] = read_blocks(client, SLOW_BLOCKS)
+            _slow_cache["read_at"] = time.monotonic()
+        except (OSError, ConnectionError, ValueError) as e:
+            # Keep serving the last complete set; read_at is unchanged, so the next scrape tries again.
+            # With nothing cached yet there is nothing to serve, so fail the scrape.
+            if not _slow_cache["regs"]:
+                raise
+            print(f"slow register refresh failed, using cached values: {e!r}", flush=True)
     regs.update(_slow_cache["regs"])
 
     r = regs.__getitem__
